@@ -383,6 +383,7 @@ export function StagedResourceDetailsCapability() {
       />
       <EditorDialog
         open={rolloutEditorOpen}
+        sx={{ '& .MuiDialog-paper:not(.MuiDialog-paperFullScreen)': { height: '80vh' } }}
         title="Rollout to Members"
         item={rolloutTemplate}
         onSave="default"
