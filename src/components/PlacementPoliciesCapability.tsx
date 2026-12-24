@@ -15,6 +15,7 @@
  */
 
 import { Icon } from '@iconify/react';
+import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
 import {
   DateLabel,
   Link,
@@ -22,13 +23,16 @@ import {
   SectionBox,
   StatusLabel,
 } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
+import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import ListItemIcon from '@mui/material/ListItemIcon';
 import ListItemText from '@mui/material/ListItemText';
 import MenuItem from '@mui/material/MenuItem';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
+import { useState } from 'react';
 import { useLocation } from 'react-router-dom';
+import { PLACEMENT_API_GROUP, resolvePlacementApiVersion } from '../fleetApi';
 
 type Props = {
   clusterPlacements: any[] | null;
@@ -38,6 +42,33 @@ type Props = {
   getPlacementStrategyType: (item: any) => 'RollingUpdate' | 'External';
 };
 
+type PlacementSnapshot = {
+  apiVersion: string;
+  spec: Record<string, unknown>;
+} & (
+  | { kind: 'ClusterResourcePlacement'; metadata: { name: string; namespace?: string } }
+  | { kind: 'ResourcePlacement'; metadata: { name: string; namespace: string } }
+);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isPlacementSnapshot(value: unknown): value is PlacementSnapshot {
+  if (!isRecord(value) || !isRecord(value.metadata) || !isRecord(value.spec)) {
+    return false;
+  }
+  return (
+    typeof value.apiVersion === 'string' &&
+    (value.kind === 'ClusterResourcePlacement' || value.kind === 'ResourcePlacement') &&
+    typeof value.metadata.name === 'string' &&
+    value.metadata.name.length > 0 &&
+    (value.metadata.namespace === undefined || typeof value.metadata.namespace === 'string') &&
+    (value.kind !== 'ResourcePlacement' ||
+      (typeof value.metadata.namespace === 'string' && value.metadata.namespace.length > 0))
+  );
+}
+
 export function PlacementPoliciesCapability({
   clusterPlacements,
   resourcePlacements,
@@ -46,6 +77,101 @@ export function PlacementPoliciesCapability({
   getPlacementStrategyType,
 }: Props) {
   const location = useLocation();
+  const [creatingDriftPlacement, setCreatingDriftPlacement] = useState(false);
+  const [driftError, setDriftError] = useState('');
+  const [createdDriftPlacement, setCreatedDriftPlacement] = useState<{
+    name: string;
+    namespace?: string;
+    cluster?: string;
+  } | null>(null);
+
+  const createDriftPlacement = async (item: { jsonData: unknown; cluster?: string }) => {
+    setCreatingDriftPlacement(true);
+    setDriftError('');
+    setCreatedDriftPlacement(null);
+
+    try {
+      const source = item?.jsonData;
+      if (!isPlacementSnapshot(source)) {
+        throw new Error('The selected placement is missing its API version, kind, name, or spec.');
+      }
+      const kind = source.kind;
+      const name = source.metadata.name;
+      const namespace = source.metadata.namespace;
+
+      const isNamespaced = kind === 'ResourcePlacement';
+      const pluralName = isNamespaced ? 'resourceplacements' : 'clusterresourceplacements';
+      const cluster = item?.cluster || undefined;
+      const version = await resolvePlacementApiVersion(pluralName, cluster);
+      const basePath = `/apis/${PLACEMENT_API_GROUP}/${version}`;
+      const path =
+        source.kind === 'ResourcePlacement'
+          ? `${basePath}/namespaces/${encodeURIComponent(source.metadata.namespace)}/${pluralName}`
+          : `${basePath}/${pluralName}`;
+      const versionedSource: unknown =
+        source.apiVersion === `${PLACEMENT_API_GROUP}/${version}`
+          ? source
+          : await ApiProxy.request(
+              `${path}/${encodeURIComponent(name)}`,
+              cluster ? { cluster } : {},
+              false
+            );
+      if (
+        !isPlacementSnapshot(versionedSource) ||
+        versionedSource.apiVersion !== `${PLACEMENT_API_GROUP}/${version}` ||
+        versionedSource.kind !== kind ||
+        versionedSource.metadata.name !== name ||
+        (isNamespaced && versionedSource.metadata.namespace !== namespace)
+      ) {
+        throw new Error('Unable to read the selected placement in the target API version.');
+      }
+      const spec = versionedSource.spec;
+      const prefix = name.slice(0, 51).replace(/[.-]+$/, '');
+      const resource = {
+        apiVersion: `${PLACEMENT_API_GROUP}/${version}`,
+        kind,
+        metadata: {
+          generateName: `${prefix}-drift-`,
+          ...(isNamespaced ? { namespace } : {}),
+        },
+        spec: {
+          ...spec,
+          strategy: {
+            applyStrategy: {
+              type: 'ReportDiff',
+              comparisonOption: 'FullComparison',
+              whenToApply: 'Always',
+              whenToTakeOver: 'Never',
+            },
+          },
+        },
+      };
+      const response = await ApiProxy.request(
+        path,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(resource),
+          ...(cluster ? { cluster } : {}),
+        },
+        false
+      );
+      if (typeof response?.metadata?.name !== 'string' || !response.metadata.name) {
+        throw new Error(
+          'The placement was created, but its name was not returned. Check the placement list before retrying.'
+        );
+      }
+      setCreatedDriftPlacement({
+        name: response.metadata.name,
+        ...(isNamespaced ? { namespace } : {}),
+        ...(cluster ? { cluster } : {}),
+      });
+    } catch (error) {
+      setDriftError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCreatingDriftPlacement(false);
+    }
+  };
 
   const searchParams = new URLSearchParams(location.search);
   const selectedName = searchParams.get('selectedName') || '';
@@ -207,6 +333,36 @@ export function PlacementPoliciesCapability({
           member clusters. Member clusters are chosen based on the policy specified in the
           placement.
         </Typography>
+        {driftError && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {driftError}
+          </Alert>
+        )}
+        {createdDriftPlacement && (
+          <Alert severity="success" sx={{ mb: 2 }}>
+            Created drift detection placement{' '}
+            <Link
+              routeName={
+                createdDriftPlacement.namespace
+                  ? 'fleet-placement-policy-details-namespace'
+                  : 'fleet-placement-policy-details-cluster'
+              }
+              params={
+                createdDriftPlacement.namespace
+                  ? {
+                      scope: 'namespace',
+                      namespace: createdDriftPlacement.namespace,
+                      placementName: createdDriftPlacement.name,
+                    }
+                  : { scope: 'cluster', placementName: createdDriftPlacement.name }
+              }
+              activeCluster={createdDriftPlacement.cluster}
+            >
+              {createdDriftPlacement.name}
+            </Link>
+            .
+          </Alert>
+        )}
         {hasSelectorFilter && (
           <SectionBox title="Active Filter">
             <Typography variant="body2">
@@ -325,6 +481,24 @@ export function PlacementPoliciesCapability({
               },
             ]}
             actions={[
+              {
+                id: 'detect-drifted-placements',
+                action: ({ item, closeMenu }: { item: any; closeMenu: () => void }) => (
+                  <MenuItem
+                    key="detect-drifted-placements"
+                    disabled={creatingDriftPlacement}
+                    onClick={() => {
+                      closeMenu();
+                      void createDriftPlacement(item);
+                    }}
+                  >
+                    <ListItemIcon>
+                      <Icon icon="mdi:compare" />
+                    </ListItemIcon>
+                    <ListItemText>Detect placement drift</ListItemText>
+                  </MenuItem>
+                ),
+              },
               {
                 id: 'view-placement-status',
                 action: ({ item, closeMenu }: { item: any; closeMenu: () => void }) => {
